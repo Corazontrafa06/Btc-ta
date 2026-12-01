@@ -123,14 +123,14 @@ EMA_STACK_SL_ATR = float(os.getenv("EMA_STACK_SL_ATR", "1.0"))  # rencana di ale
 EMA_STACK_TP_R = float(os.getenv("EMA_STACK_TP_R", "2.0"))
 EMA_STACK_VALID_HOURS = int(os.getenv("EMA_STACK_VALID_HOURS", "48"))
 # Panel strategi / alert tambahan
-BOT_LONG_ALERTS = os.getenv("BOT_LONG_ALERTS", "0") == "1"          # setup LONG bot: info saja (backtest negatif)
+BOT_LONG_ALERTS = os.getenv("BOT_LONG_ALERTS", "1") == "1"          # aktifkan tracking & alert LONG (tetap difilter Weekly & RSI H4)
 STRAT_WATCH = [x.strip() for x in os.getenv("STRAT_WATCH", "trend:LONG").split(",") if x.strip()]  # alert "pantauan"
 STRAT_ALERTS = os.getenv("STRAT_ALERTS", "1") == "1"
 STRAT_COOLDOWN_HOURS = float(os.getenv("STRAT_COOLDOWN_HOURS", "6"))
 SNIPER_ALERT_COOLDOWN_HOURS = float(os.getenv("SNIPER_ALERT_COOLDOWN_HOURS", "12"))
 NEWS_CACHE_MINUTES = int(os.getenv("NEWS_CACHE_MINUTES", "10"))
 FORMING_MAX_ATR = 1.2          # hanya FORMING kalau zona ≤ 1.2 ATR
-TRIGGER_MAX_ATR = 0.35         # harga harus sangat dekat / sudah di zona saat trigger
+TRIGGER_MAX_ATR = 0.85         # toleransi jarak setelah candle H1 konfirmasi close
 
 REQUEST_TIMEOUT = 15
 HEADERS = {
@@ -869,19 +869,21 @@ def analyze_tf(df: pd.DataFrame, label: str) -> Dict[str, Any]:
     close = df["close"]
     last = float(close.iloc[-1])
     prev = float(close.iloc[-2]) if len(close) > 1 else last
+    # Gunakan candle yang sudah closed untuk bias HTF agar pantulan intraday tidak memicu flicker INVALID
+    bias_close = float(close.iloc[-2]) if len(close) > 2 and label in ("H4", "Daily", "Weekly") else last
     ema20 = ema(close, 20)
     ema50 = ema(close, 50)
     ema_len = 200 if len(close) >= 220 else max(20, len(close) // 2)
     ema200 = ema(close, ema_len)
     e20, e50, e200 = float(ema20.iloc[-1]), float(ema50.iloc[-1]), float(ema200.iloc[-1])
 
-    if e20 > e50 > e200 and last > e20:
+    if e20 > e50 > e200 and bias_close > e20:
         bias, bias_score = "STRONG BULLISH", 2
-    elif e20 > e50 and last > e50:
+    elif e20 > e50 and bias_close > e50:
         bias, bias_score = "BULLISH", 1
-    elif e20 < e50 < e200 and last < e20:
+    elif e20 < e50 < e200 and bias_close < e20:
         bias, bias_score = "STRONG BEARISH", -2
-    elif e20 < e50 and last < e50:
+    elif e20 < e50 and bias_close < e50:
         bias, bias_score = "BEARISH", -1
     else:
         bias, bias_score = "NEUTRAL / RANGE", 0
@@ -911,8 +913,9 @@ def analyze_tf(df: pd.DataFrame, label: str) -> Dict[str, Any]:
     atr_val = _finite(atr(df).iloc[-1], last * 0.01)
     order = 4 if label in ("15m", "H1") else 5
     res_levels, sup_levels = find_swing_levels(df, order=order)
-    resistances = sorted(level for level in res_levels if level > last)[:4]
-    supports = sorted((level for level in sup_levels if level < last), reverse=True)[:4]
+    # Toleransi 0.35 ATR agar level S/R yang sedang diuji tidak hilang saat disentuh harga
+    resistances = sorted(level for level in res_levels if level > last - 0.35 * atr_val)[:4]
+    supports = sorted((level for level in sup_levels if level < last + 0.35 * atr_val), reverse=True)[:4]
 
     mid, upper, lower, width, percent_b = bollinger(close)
     width_now = _finite(width.iloc[-2] if len(width) > 2 else width.iloc[-1])
@@ -1145,26 +1148,27 @@ def zone_tagged(df: pd.DataFrame, idea: Dict[str, Any]) -> bool:
 
 
 def confirmation(dfs: Dict[str, pd.DataFrame], side: str, sweep: Optional[Dict[str, Any]]) -> Tuple[bool, str, bool]:
-    """Prioritas H1 → H4. Return (confirmed, note, taker_is_strict)."""
-    # Sweep tetap dihormati (paling kuat)
+    """Prioritas H1 (2 candle closed terakhir) → H4. Return (confirmed, note, taker_is_strict)."""
     if sweep and sweep.get("side") == side:
         return True, f"sweep {sweep['tf']} di {sweep['level']:,.0f}", False
 
-    # 1. Prioritas utama: H1
     df_h1 = dfs.get("H1")
     if df_h1 is not None:
-        if side == "LONG":
-            if bullish_engulf(df_h1):
-                return True, "bullish engulf H1", True
-            if bullish_pin(df_h1):
-                return True, "pin bullish H1", False
-        else:
-            if bearish_engulf(df_h1):
-                return True, "bearish engulf H1", True
-            if bearish_pin(df_h1):
-                return True, "pin bearish H1", False
+        for end_idx, tag in ((len(df_h1), "H1"), (len(df_h1) - 1, "H1 prev")):
+            sub = df_h1.iloc[:end_idx]
+            if len(sub) < 3:
+                continue
+            if side == "LONG":
+                if bullish_engulf(sub):
+                    return True, f"bullish engulf {tag}", True
+                if bullish_pin(sub):
+                    return True, f"pin bullish {tag}", False
+            else:
+                if bearish_engulf(sub):
+                    return True, f"bearish engulf {tag}", True
+                if bearish_pin(sub):
+                    return True, f"pin bearish {tag}", False
 
-    # 2. Fallback H4 (lebih jarang dipakai)
     df_h4 = dfs.get("H4")
     if df_h4 is not None:
         if side == "LONG":
@@ -1304,7 +1308,6 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
     if weekly_against:
         if not BLOCK_AGAINST_WEEKLY:
             passes.append("Weekly masih melawan, aggressive dimatikan kalau Weekly strong")
-        # kalau BLOCK_AGAINST_WEEKLY aktif, alasannya muncul di blok filter kualitas
     elif direction != "NEUTRAL" and weekly == 0:
         passes.append("Weekly netral, tidak memblokir")
     elif direction != "NEUTRAL":
@@ -1315,7 +1318,7 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if direction == "BEARISH":
             passes.append(f"EMA stack SHORT (aturan kamu: EMA{EMA_FAST} di atas EMA{EMA_MID} & EMA{EMA_SLOW} di H1/H3/H4) searah SHORT")
         elif direction == "BULLISH":
-            passes.append(f"EMA stack SHORT aktif melawan HTF bullish — aggressive LONG dimatikan")
+            passes.append("EMA stack SHORT aktif melawan HTF bullish — aggressive LONG dimatikan")
         else:
             passes.append("EMA stack SHORT aktif, HTF netral — hanya peringatan, belum ada setup")
     elif stack["complete"] and direction == "BEARISH":
@@ -1336,14 +1339,12 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
         anchor_note = ""
 
         if side == "LONG":
-            # 1. Sweep (paling kuat)
             if sweep and sweep["side"] == "LONG":
                 entry_low = float(sweep["level"])
                 entry_high = entry_low + atr_h1 * 0.35
                 sl = float(sweep["wick"]) - atr_h1 * 0.25
                 anchor_note = f"reclaim sweep {sweep['tf']}"
             else:
-                # 2. H1 nearest support + H4 support (confluence)
                 h1_sup = h1.get("nearest_sup")
                 h4_sup = h4.get("nearest_sup")
                 candidates = []
@@ -1351,20 +1352,17 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
                     candidates.append(("H1", float(h1_sup)))
                 if h4_sup:
                     candidates.append(("H4", float(h4_sup)))
-                # Pilih yang paling dekat di bawah harga, tapi tidak terlalu jauh
-                valid = [(tf, lv) for tf, lv in candidates if lv < price and (price - lv) / atr_val < 2.8]
+                valid = [(tf, lv) for tf, lv in candidates if lv < price + 0.35 * atr_val and (price - lv) / atr_val < 2.8]
                 if valid:
-                    # Prefer level yang lebih dekat + ada confluence
                     valid.sort(key=lambda x: abs(price - x[1]))
                     best_tf, best_lv = valid[0]
-                    # Cek confluence: kalau H1 & H4 dekat, pakai zona lebih lebar sedikit
                     if len(valid) >= 2 and abs(valid[0][1] - valid[1][1]) / atr_val < 0.45:
                         lo = min(valid[0][1], valid[1][1])
                         hi = max(valid[0][1], valid[1][1])
                         entry_low = lo
                         entry_high = hi + atr_h1 * 0.20
                         sl = lo - atr_h1 * 0.75
-                        anchor_note = f"zona confluence H1+H4 support"
+                        anchor_note = "zona confluence H1+H4 support"
                     else:
                         entry_low = best_lv
                         entry_high = best_lv + atr_h1 * 0.40
@@ -1394,7 +1392,7 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
                     candidates.append(("H1", float(h1_res)))
                 if h4_res:
                     candidates.append(("H4", float(h4_res)))
-                valid = [(tf, lv) for tf, lv in candidates if lv > price and (lv - price) / atr_val < 2.8]
+                valid = [(tf, lv) for tf, lv in candidates if lv > price - 0.35 * atr_val and (lv - price) / atr_val < 2.8]
                 if valid:
                     valid.sort(key=lambda x: abs(x[1] - price))
                     best_tf, best_lv = valid[0]
@@ -1404,7 +1402,7 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
                         entry_high = hi
                         entry_low = lo - atr_h1 * 0.20
                         sl = hi + atr_h1 * 0.75
-                        anchor_note = f"zona confluence H1+H4 resistance"
+                        anchor_note = "zona confluence H1+H4 resistance"
                     else:
                         entry_high = best_lv
                         entry_low = best_lv - atr_h1 * 0.40
@@ -1420,7 +1418,6 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
                     resistances=resistances, supports=supports, book=book, note=anchor_note,
                 )
 
-        # Aggressive hanya kalau momentum sangat kuat + tidak ada zona pullback dekat
         agg_blocks = _aggressive_blocks(side, analyses, dfs, flow)
         if side == "LONG" and stack["short"]:
             agg_blocks.append(f"EMA stack SHORT aktif (EMA{EMA_FAST} di atas {EMA_MID}/{EMA_SLOW} di H1/H3/H4)")
@@ -1459,13 +1456,12 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
             if agg_idea:
                 agg_idea, agg_reason = None, why
 
-    # ========== PHASE LOGIC (lebih ketat) ==========
+    # ========== PHASE LOGIC ==========
     if cons_idea:
         dist = zone_distance(price, cons_idea)
         dist_atr = dist / atr_val if atr_val else 99
         cons_idea["distance_atr"] = dist_atr
 
-        # Hanya anggap "tagged" kalau H1 benar-benar menyentuh zona
         tagged = zone_tagged(dfs.get("H1"), cons_idea) if "H1" in dfs else False
         if not tagged and "H4" in dfs:
             tagged = zone_tagged(dfs["H4"], cons_idea)
@@ -1475,22 +1471,19 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
             sweep if sweep and sweep["side"] == cons_idea["side"] else None
         )
 
-        # Volume wajib dari H1 (atau H4 kalau confirmation dari H4)
         vol_ok = False
         if ok:
             prefer_tf = "H1" if "H1" in how else ("H4" if "H4" in how else "H1")
             if prefer_tf in dfs:
                 vol_ok = volume_confirms(dfs[prefer_tf], cons_idea["side"], strict_taker=strict)
-            # Fallback longgar sedikit kalau volume H1 borderline
             if not vol_ok and "H1" in dfs:
                 ratio, taker = volume_stats(dfs["H1"])
-                if ratio >= 0.85:
-                    if cons_idea["side"] == "LONG" and taker >= 0.48:
+                if ratio >= 0.80:
+                    if cons_idea["side"] == "LONG" and taker >= 0.46:
                         vol_ok = True
-                    elif cons_idea["side"] == "SHORT" and taker <= 0.52:
+                    elif cons_idea["side"] == "SHORT" and taker <= 0.54:
                         vol_ok = True
 
-        # Phase decision
         if cons_idea["side"] == "SHORT" and stack["short"]:
             cons_idea["note"] = f"{cons_idea['note']}; EMA stack SHORT mendukung"
         if tagged and ok and vol_ok and dist_atr <= TRIGGER_MAX_ATR:
@@ -1506,7 +1499,6 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
             cons_idea["phase"] = "FORMING"
             cons_idea["note"] = f"{cons_idea['note']}; menunggu harga masuk zona"
 
-        # Alertable jauh lebih ketat
         cons_idea["alertable"] = (
             cons_idea["phase"] == "TRIGGERED"
             or (cons_idea["phase"] == "FORMING" and dist_atr <= FORMING_MAX_ATR and tagged)
@@ -1524,7 +1516,6 @@ def build_decision(bundle: Dict[str, Any]) -> Dict[str, Any]:
         selected = cons_idea
         passes.append(f"alert memakai conservative {cons_idea['phase'].lower()}")
     elif agg_idea and agg_idea.get("alertable"):
-        # Aggressive hanya kalau zona conservative jauh (> 2.5 ATR) atau tidak ada
         far = not cons_idea or cons_idea.get("distance_atr", 99) > 2.5
         if cons_idea and not far:
             blocks.append("aggressive lolos, tapi zona conservative masih cukup dekat — tidak dikejar")
@@ -1820,7 +1811,7 @@ def format_ema_stack(stack: Optional[Dict[str, Any]]) -> List[str]:
             f"{label}: {marks[row['state']]}  ({fmt_price(row['fast'])} / {fmt_price(row['mid'])} / {fmt_price(row['slow'])})"
         )
     if stack["short"]:
-        lines.append(f"➡️ <b>EMA STACK SHORT AKTIF</b> (3/3 TF)")
+        lines.append("➡️ <b>EMA STACK SHORT AKTIF</b> (3/3 TF)")
     elif stack["long"]:
         lines.append("➡️ Mirror: kuning di bawah semua di 3/3 TF (versi LONG, info saja)")
     else:
@@ -2283,6 +2274,19 @@ async def _strategy_alerts(context: ContextTypes.DEFAULT_TYPE, bundle: Dict[str,
                 set_signal_state(name, zone)
 
 
+def _zone_touched_since(df: Optional[pd.DataFrame], plan: Dict[str, Any], since: Optional[datetime]) -> bool:
+    if df is None or len(df) < 2:
+        return False
+    rows = df[df["open_time"] >= pd.Timestamp(since)] if (since and "open_time" in df.columns) else df.tail(6)
+    if rows.empty:
+        rows = df.tail(4)
+    low, high = float(plan["entry_low"]), float(plan["entry_high"])
+    for row in rows.itertuples(index=False):
+        if float(row.low) <= high and float(row.high) >= low:
+            return True
+    return False
+
+
 async def _scan_locked(context: ContextTypes.DEFAULT_TYPE) -> None:
     session: aiohttp.ClientSession = context.application.bot_data["session"]
     try:
@@ -2328,52 +2332,58 @@ async def _scan_locked(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if active is not None and active["state"] == "FORMING":
         plan = _plan_from_row(active)
-        against = (
-            decision["direction"] == "NEUTRAL"
-            or _bias_against(active, decision)
-            or (selected is not None and selected["side"] != active["side"])
-        )
-        # Zona dianggap sama jika side/style sama dan mid/SL cukup dekat (toleransi lebih longgar)
-        similar = selected is not None and _same_zone(active, selected)
-        moved = selected is not None and not similar
         created = _parse_iso(active["created_at"])
         age = (_now() - created) if created else timedelta(0)
         dist = zone_distance(decision["price"], plan)
-        atr_val = float(active["atr"] or 1)
+        atr_val = float(active["atr"] or decision["atr"] or 1.0)
+
+        # 1. Cek apakah zona aktif sudah tersentuh & terkonfirmasi langsung (tanpa tergantung S/R geser)
+        sweep_dir = decision.get("sweep")
+        sweep_match = sweep_dir if sweep_dir and sweep_dir.get("side") == active["side"] else None
+        touched = _zone_touched_since(bundle["dfs"].get("H1"), plan, created) or (
+            "H1" in bundle["dfs"] and zone_tagged(bundle["dfs"]["H1"], plan)
+        )
+        ok, how, strict = confirmation(bundle["dfs"], active["side"], sweep_match)
+        vol_ok = True
+        if ok and "H1" in bundle["dfs"]:
+            ratio, taker = volume_stats(bundle["dfs"]["H1"])
+            vol_ok = volume_confirms(bundle["dfs"]["H1"], active["side"], strict_taker=strict) or (
+                ratio >= 0.80 and ((active["side"] == "LONG" and taker >= 0.46) or (active["side"] == "SHORT" and taker <= 0.54))
+            )
+
+        if touched and ok and vol_ok and (dist / atr_val) <= TRIGGER_MAX_ATR:
+            note_trig = f"{plan['note']}; konfirmasi {how}".strip("; ")
+            plan["note"] = note_trig
+            update_setup(
+                active["id"],
+                state="TRIGGERED",
+                triggered_at=_iso(),
+                last_notified="TRIGGERED",
+                note=note_trig,
+            )
+            await _push(context, bundle, "TRIGGERED", plan)
+            return
+
+        # 2. Hanya INVALID jika arah HTF berbalik berlawanan (bukan sekadar NEUTRAL sementara)
+        against = _bias_against(active, decision) or (
+            selected is not None and selected["side"] != active["side"]
+        )
         ran_away = False
         if active["side"] == "LONG" and decision["price"] >= plan["tp1"] and decision["price"] > plan["entry_high"] + 3.0 * atr_val:
             ran_away = True
         if active["side"] == "SHORT" and decision["price"] <= plan["tp1"] and decision["price"] < plan["entry_low"] - 3.0 * atr_val:
             ran_away = True
-        # FORMING expire lebih sabar: 36 jam, atau benar-benar lari jauh
+
         stale = age > timedelta(hours=36) or ran_away or dist > 4.0 * atr_val
-        if against or (moved and age > timedelta(hours=2)) or stale:
+        if against or stale:
             if against:
-                close_setup(active["id"], "INVALID", "INVALID", None, "bias HTF berubah")
-                await broadcast(context.bot, format_alert("INVALID", plan, "Arah HTF tidak lagi mendukung."))
+                close_setup(active["id"], "INVALID", "INVALID", None, "bias HTF berbalik arah")
+                await broadcast(context.bot, format_alert("INVALID", plan, "Arah HTF berbalik berlawanan dengan setup."))
             else:
-                why = "Zona berpindah signifikan." if moved else "Harga tidak mengisi zona dalam waktu wajar."
+                why = "Harga sudah berlari melewati target tanpa mengisi zona." if ran_away else "Harga tidak mengisi zona dalam 36 jam."
                 close_setup(active["id"], "EXPIRED", "EXPIRED", None, why)
                 await broadcast(context.bot, format_alert("EXPIRED", plan, why))
             active = None
-        elif similar and selected is not None:
-            # Update zona yang sedikit bergeser tanpa expire, supaya lebih konsisten
-            update_setup(
-                active["id"],
-                entry_low=selected["entry_low"],
-                entry_high=selected["entry_high"],
-                sl=selected["sl"],
-                tp1=selected["tp1"],
-                tp2=selected["tp2"],
-                rr=selected["rr"],
-                note=selected.get("note", plan["note"]),
-                last_notified="UPDATED",
-            )
-            # Jika phase berubah jadi TRIGGERED, promote
-            if selected["phase"] == "TRIGGERED":
-                update_setup(active["id"], state="TRIGGERED", triggered_at=_iso(), last_notified="TRIGGERED")
-                await _push(context, bundle, "TRIGGERED", selected)
-            return
         else:
             return
 
@@ -2476,7 +2486,7 @@ Alert hanya keluar saat setup berkualitas.
 • TRIGGERED hanya kalau candle H1 + volume konfirmasi
 • FORMING hanya jika zona ≤ 1.2 ATR
 • Cooldown zona 6 jam
-• Alert hanya untuk strategi dengan backtest OOS positif (🔔). LONG bot = info saja. Trend LONG = 👁 pantauan
+• Alert hanya untuk strategi dengan backtest OOS positif (🔔). LONG bot = info/alert terfilter. Trend LONG = 👁 pantauan
 • Tidak entry melawan Weekly, tidak kejar RSI H4 ekstrem (≥65 LONG / ≤35 SHORT), TP2 maks 4R
 • EMA stack SHORT (aturan kamu): kuning EMA7 di atas biru EMA25 &amp; pink EMA99 di H1+H3+H4 → alert sekali saat aktif
 
@@ -2558,6 +2568,9 @@ async def _with_bundle(update: Update, context: ContextTypes.DEFAULT_TYPE, wait:
 async def cmd_harian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     status, bundle, decision = await _with_bundle(update, context, "⏳ Menghitung EMA harian…")
     if bundle is None:
+        return
+    if "1d" not in bundle.get("raw", {}):
+        await status.edit_text("❌ Data Daily (1d) gagal diambil. Coba lagi sebentar.")
         return
     text = MT.format_daily(MT.daily_ema(bundle["raw"]["1d"], float(bundle["price"])), strategy_stats().get("ema_stack:SHORT"))
     await reply_long(update, text, status)
